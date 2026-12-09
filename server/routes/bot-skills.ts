@@ -8,10 +8,13 @@ import { botSkillTemplateSchema } from "../new-bot-defaults.ts";
 import { fetchSkillFromSource, skillImportToken } from "../skill-fetch.ts";
 import { readDepartmentSkills } from "../department-skills.ts";
 import { planSkillFolder, SKILL_FOLDER_LIMITS, skillImportSummary } from "../skill-folder.ts";
-import { installLibrarySkill, libraryGrantFor, listLibrarySkills, readLibrarySkillFile, readSkillLibraryIndex, setLibrarySkillDepartments, setLibrarySkillEveryBot, setLibrarySkillOptOut, setLibrarySkillReviewState, renameLibrarySkill, skillsLibraryEnabled, skillsLibraryRoot, unassignLibrarySkill } from "../skill-library.ts";import {
-  installSkill, listBotSkillsWithOrigin, listSkills, listStagedSkillWrites, parseSkillMd, removeSkill, scanSkillText, setSkillEnabled,
+import { installLibrarySkill, libraryGrantFor, listLibrarySkills, readLibrarySkillFile, readSkillLibraryIndex, setLibrarySkillDepartments, setLibrarySkillEveryBot, setLibrarySkillOptOut, setLibrarySkillReviewState, renameLibrarySkill, skillsLibraryEnabled, skillsLibraryRoot, unassignLibrarySkill } from "../skill-library.ts";
+import {
+  formatSkillScanWarning, installSkill, listBotSkillsWithOrigin, listSkills, listStagedSkillWrites, parseSkillMd, removeSkill,
+  scanSkillText, setSkillEnabled,
   type SkillListing, type StagedSkillWrite,
 } from "../skills.ts";
+import { fromPairedDevice } from "../request-auth.ts";
 import type { BotRecord, Store } from "../store.ts";
 import { githubAudience } from "./github-sign-in.ts";
 import { withAllBotsOffer } from "./skills-for-all-bots.ts";
@@ -83,6 +86,8 @@ export function createBotSkillsRoutes(deps: BotSkillsRouteDeps): RouteHandler {
     if (m && method === "POST") {
       if (!store.bot(m[1])) return json(res, 404, { error: "no such bot" });
       if (url.searchParams.get("from") === "folder") {
+        // Files with their execute bits, beyond the links and written commands the phone adds.
+        if (fromPairedDevice(req, auth)) return json(res, 403, { error: "Add a skill folder on your computer." });
         const body = localFolderUpload.safeParse(await readBody(req, LOCAL_FOLDER_BODY_MAX));
         if (!body.success) return json(res, 400, { error: "Expected the contents of one skill folder" });
         let bytes = 0;
@@ -215,7 +220,7 @@ export function createBotSkillsRoutes(deps: BotSkillsRouteDeps): RouteHandler {
         license: skill.license,
         compatibility: skill.compatibility,
         tags: skill.tags,
-        warnings: scanSkillText(parsed.data.text),
+        warnings: scanSkillText(parsed.data.text).map((code) => formatSkillScanWarning(code)),
         reviewState: "disabled",
       });
       if ("error" in installed) return json(res, 422, { error: installed.error });

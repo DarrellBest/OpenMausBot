@@ -103,6 +103,19 @@ describe("scopes", () => {
     }
   });
 
+  it("keys a Skill Burger's scope on its real name, so an encoded separator cannot open a sub-path to a client", () => {
+    for (const method of ["GET", "PATCH", "DELETE"] as const) expect(requiredScope(method, "/api/skill-burgers/deploy-prod"), method).toBe("client");
+    expect(requiredScope("POST", "/api/skill-burgers/deploy-prod/paths")).toBe("client");
+    for (const [method, path] of [
+      ["POST", "/api/skill-burgers/deploy-prod%2Fpaths"],
+      ["GET", "/api/skill-burgers/deploy-prod%2Fruns"],
+      ["GET", "/api/skill-burgers/deploy-prod%2Ffix"],
+      ["GET", "/api/skill-burgers/deploy%2Dprod%2Fruns"],
+      ["GET", "/api/skill-burgers/deploy-prod/runs"],
+      ["GET", "/api/skill-burgers/Deploy-Prod"],
+    ] as const) expect(requiredScope(method, path), `${method} ${path}`).toBe("admin");
+  });
+
   it("lets a member reach a connection card's authorize, whose handler decides who may sign in, and nothing past it", () => {
     for (const [method, path] of [
       ["POST", "/api/bots/bot-1/connector-cards/card-1/authorize"],
@@ -242,6 +255,41 @@ describe("scopes", () => {
     expect(requiredScope("POST", "/api/shared-computers/c1/link", { sharedComputers: true })).toBe("admin");
   });
 
+  it("lets a signed-in member reach only per-bot Local VM routes when perBotLocalVm is enabled, never chat-only pairings or shared/pool/VPS targets", () => {
+    const botHash = "a".repeat(64);
+    const allowed: ReadonlyArray<readonly [string, string]> = [
+      ["GET", "/api/bots/x/local-computer"],
+      ["POST", "/api/bots/x/local-computer/start"],
+      ["POST", "/api/bots/x/local-computer/screenshot"],
+      ["POST", "/api/bots/x/local-computer/join"],
+      ["GET", "/api/bots/x/computer/control"],
+      ["POST", "/api/bots/x/computer/control"],
+      ["POST", "/api/bots/x/computer/viewer-close"],
+      ["GET", `/api/desktop-viewer/local/bot-${botHash}`],
+      ["GET", `/api/desktop-viewer/local/bot-${botHash}/websockify`],
+    ];
+    for (const [method, path] of allowed) {
+      expect(requiredScope(method, path, { perBotLocalVm: true }, true), `${method} ${path} (member)`).toBe("client");
+      expect(requiredScope(method, path, { perBotLocalVm: true }, false), `${method} ${path} (chat-only)`).toBe("admin");
+      expect(requiredScope(method, path, { perBotLocalVm: false }, true), `${method} ${path} (not per-bot)`).toBe("admin");
+    }
+    for (const [method, path] of [
+      ["GET", "/api/local-computer"],
+      ["POST", "/api/local-computer/start"],
+      ["POST", "/api/bots/x/local-computer/run"],
+      ["POST", "/api/bots/x/local-computer/stop"],
+      ["POST", "/api/bots/x/local-computer/remove"],
+      ["POST", "/api/bots/x/computer/exec"],
+      ["POST", "/api/bots/x/computer/join"],
+      ["GET", "/api/desktop-viewer/local/shared"],
+      ["GET", "/api/desktop-viewer/local/shared/websockify"],
+      ["GET", "/api/desktop-viewer/local/pool-0"],
+      ["GET", "/api/desktop-viewer/vps/x"],
+    ] as const) {
+      expect(requiredScope(method, path, { perBotLocalVm: true }, true), `${method} ${path} stays admin`).toBe("admin");
+    }
+  });
+
   it("limits a client's bot and room edits to display fields, naming the field it refused", () => {
     expect(clientBotPatchViolation({ unread: true })).toBeNull();
     expect(clientBotPatchViolation({ pinned: true, color: "green" })).toBeNull();
@@ -339,7 +387,8 @@ describe("resolveRequestAuth", () => {
     ]) expect(check(method, path).auth?.kind, path).toBe("loopback");
     expect(check("GET", "/api/phones/self/jobs").auth).toEqual({ kind: "loopback", scopes: ["admin", "client"], companionDevice: "phone-1" });
     expect(check("GET", "/api/bots/b/skills").auth?.kind).toBe("loopback");
-    expect(check("POST", "/api/bots/b/skills").auth).toBeNull();
+    expect(check("POST", "/api/bots/b/skills").auth?.kind).toBe("loopback");
+    expect(check("GET", "/api/bots/b/skills/research").auth).toBeNull();
     expect(check("DELETE", "/api/attachments/abc-1.jpg").auth).toEqual({ kind: "loopback", scopes: ["admin", "client"], companionDevice: "phone-1" });
     expect(check("DELETE", "/api/attachments/..%2Fconfig.json").auth).toBeNull();
     const plain = resolveRequestAuth(request({ host: "127.0.0.1:8799", "x-openmausbot-companion": "1", "x-openmausbot-companion-device": "phone-1" }, "GET"), {
@@ -472,12 +521,13 @@ describe("resolveRequestAuth", () => {
     expect(connectorRefresh.status).toBe(403);
     for (const path of ["/api/desktop-viewer/vps/bot-1", "/api/desktop-viewer/local/shared/websockify", "/api/webhooks/hook-1/address", "/api/setup-import/grok",
       "/api/local-computer", "/api/bots/bot-1/local-computer", "/api/usb-phones/PHONE1/stream", "/api/usb-phones/emulator-5554/stream", "/api/usb-phones/SM.G991B/stream",
-      "/api/bots/bot-1/browser/stream", "/api/bots/bot-1/browser/desktop"]) {
+      "/api/bots/bot-1/browser/stream", "/api/bots/bot-1/browser/desktop", "/api/mcp/servers"]) {
       expect(resolveRequestAuth(request({ host: "127.0.0.1:8799" }, "GET"), options(path)).status, path).toBe(403);
       expect(resolveRequestAuth(request({ host: "127.0.0.1:8799", "x-openmausbot-desktop-owner": "owner-token-123" }, "GET"), options(path)).auth?.kind, path)
         .toBe("loopback");
     }
-    for (const path of ["/api/webhooks", "/api/local-computer/instances", "/api/bots/bot-1/local-computer/screenshot", "/api/usb-phones"]) {
+    for (const path of ["/api/webhooks", "/api/local-computer/instances", "/api/bots/bot-1/local-computer/screenshot", "/api/usb-phones",
+      "/api/bots/bot-1/mcp-servers", "/api/mcp/servers/linear/sign-in/00000000-0000-0000-0000-000000000000"]) {
       expect(resolveRequestAuth(request({ host: "127.0.0.1:8799" }, "GET"), options(path)).auth?.kind, path).toBe("loopback");
     }
     expect(resolveRequestAuth(
@@ -486,8 +536,8 @@ describe("resolveRequestAuth", () => {
     ).auth?.kind).toBe("loopback");
   });
 
-  it("lets only the desktop's own page or main process read or press Update all's engines over loopback", () => {
-    const options = { sessions, cookieName, streamPath: "/api/events", url: new URL("/api/updates/engines", "http://x"), loopbackMutationToken: "owner-token-123" };
+  it.each(["/api/updates/engines", "/api/updates/clis"])("lets only the desktop's own page or main process read or press %s over loopback", (path) => {
+    const options = { sessions, cookieName, streamPath: "/api/events", url: new URL(path, "http://x"), loopbackMutationToken: "owner-token-123" };
     const owner = { "x-openmausbot-desktop-owner": "owner-token-123" };
     for (const method of ["GET", "POST"]) {
       const program = resolveRequestAuth(request({ host: "127.0.0.1:8799" }, method), options);
