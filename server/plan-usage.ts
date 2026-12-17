@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { InstanceConfigMap } from "./contracts.ts";
 import { resolveClaudeConfigDir } from "./drivers/claude.ts";
 import { codexHome } from "./drivers/codex-identity.ts"; import { chatgptAccountHome, chatgptAccountSignsInByDevice } from "./drivers/codex-account-home.ts";
@@ -19,6 +20,8 @@ export interface PlanWindow {
   remainingPercent: number | null;
   usedPercent: number | null;
   resetsAt: string | null;
+  /** Whose allowance this window is when it is not the whole account's: the name of the Antigravity model group it came from. */
+  meter?: string;
 }
 
 /** Money in the provider's minor units: 4631 with exponent 2 is 46.31. */
@@ -103,6 +106,10 @@ export interface PlanUsageDeps {
   credentials: CredentialReader;
   now?: () => number;
   timeoutMs?: number;
+  claudeRefresh?: {
+    get(id: string): { readTerminalSignIn?: () => Promise<boolean> } | null;
+    renewed(id: string, checkedSince: number): void | Promise<void>;
+  };
   /** Antigravity's report from its CLI; null when the account's runtime has none to give. */
   antigravity?: (account: PlanAccount) => Promise<unknown>;
 }
@@ -112,6 +119,8 @@ export interface CredentialSource {
   env?: NodeJS.ProcessEnv;
   now?: () => number;
   readClaudeKeychain?: (service: string) => string | null | Promise<string | null>;
+  /** OpenCode v2's logins from its database, keyed by provider as v1's auth.json was; null when there is none. */
+  readOpenCodeStore?: (path: string) => string | null;
 }
 
 const PROVIDER_TIMEOUT_MS = 8_000;
@@ -218,11 +227,13 @@ export function parseAntigravityUsage(body: unknown): PlanWindows {
   let fiveHour = closedWindow(), weekly = closedWindow();
   const models: PlanModelUsage[] = [];
   for (const group of groups.map(asRecord)) {
+    const name = typeof group?.name === "string" ? group.name : "Antigravity";
     const windows: PlanExtra[] = [];
     for (const bucket of Array.isArray(group?.buckets) ? group.buckets.map(asRecord) : []) {
       const left = finiteNumber(bucket?.remaining_fraction);
       if (left == null || (bucket?.window !== "5h" && bucket?.window !== "weekly")) continue;
-      const window = openWindow(100 - left * 100, isoOrNull(bucket.reset_time));
+      // Each headline window is the tightest group's, so it carries that group's name.
+      const window = { ...openWindow(100 - left * 100, isoOrNull(bucket.reset_time)), meter: name };
       if (bucket.window === "5h") {
         if (!fiveHour.available || window.usedPercent! > fiveHour.usedPercent!) fiveHour = window;
         windows.push(extraLine("5-hour", window));
@@ -231,7 +242,7 @@ export function parseAntigravityUsage(body: unknown): PlanWindows {
         windows.push(extraLine("Weekly", window));
       }
     }
-    if (windows.length) models.push({ name: typeof group?.name === "string" ? group.name : "Antigravity", windows });
+    if (windows.length) models.push({ name, windows });
   }
   return { plan: null, fiveHour, weekly, extra: [], models: models.length > 1 ? models : [] };
 }
@@ -265,7 +276,7 @@ export function fileCredentialReader(source: CredentialSource): CredentialReader
       const at = now();
       if (account.driver === "claude") return readClaudeCredential(account, merged, source, at);
       if (account.driver === "codex") return readCodexCredential(merged, source.readText, at);
-      return readOpenCodeCredential(merged, source.readText, at);
+      return readOpenCodeCredential(merged, source.readText, at, source.readOpenCodeStore);
     },
   };
 }
@@ -282,6 +293,7 @@ export function defaultCredentialReader(env: NodeJS.ProcessEnv = process.env): C
         return null;
       }
     },
+    readOpenCodeStore: readOpenCodeDatabase,
     ...(process.platform === "darwin" && !sealedFixture() ? { readClaudeKeychain: readDarwinClaudeKeychain } : {}),
   });
 }
@@ -301,6 +313,7 @@ export function clearPlanUsageCache(): void {
 export async function loadPlanUsage(input: {
   accounts: PlanAccount[];
   refresh?: boolean;
+  claudeRefresh?: PlanUsageDeps["claudeRefresh"];
   now?: number;
   fetch?: PlanFetch;
   credentials?: CredentialReader;
@@ -317,8 +330,9 @@ export async function loadPlanUsage(input: {
   const report = await fetchPlanUsage(input.accounts, {
     fetch: input.fetch ?? ((url, init) => globalThis.fetch(url, init)),
     credentials: input.credentials ?? defaultCredentialReader(input.env),
-    now: () => now,
+    now: input.now === undefined ? Date.now : () => now,
     timeoutMs: input.timeoutMs,
+    claudeRefresh: input.refresh ? input.claudeRefresh : undefined,
     antigravity: input.antigravity ?? ((account) => readAntigravityUsage(account.id, account.cli, { ...(input.env ?? process.env), ...account.environment })),
   });
   cachedReport = { at: now, key, accounts: new Set(input.accounts.map((account) => planUsageCacheKey([account]))), report };
@@ -735,11 +749,13 @@ function readCodexCredential(
 
 
 
-/** The key saved in Settings, or the login `opencode auth login` keeps. `auth.json` is where OpenCode v1 wrote one; v2 keeps credentials in its own database, so this path covers installs migrated from v1 (the saved key covers v2). */
-function readOpenCodeCredential(env: NodeJS.ProcessEnv, readText: (path: string) => string | null, now: number): PlanCredential {
+/** The key saved in Settings, or the login `opencode auth login` keeps: in `auth.json` on OpenCode v1, in its own
+ * database (`opencode.db`) on v2. */
+function readOpenCodeCredential(env: NodeJS.ProcessEnv, readText: (path: string) => string | null, now: number,
+  readStore?: (path: string) => string | null): PlanCredential {
   const key = secretString(env.OPENCODE_API_KEY);
   if (key) return { token: key, accountId: null, expired: false };
-  const raw = env.OPENCODE_AUTH_CONTENT?.trim() || openCodeAuthText(env, readText);
+  const raw = env.OPENCODE_AUTH_CONTENT?.trim() || openCodeAuthText(env, readText) || openCodeStoreText(env, readStore);
   const stored = asRecord(parseJson(raw));
   // A Go login lives under "opencode-go", a Zen one under "opencode"; the CLI lists Go first too.
   const entry = [stored?.["opencode-go"], stored?.opencode].map((value) => asRecord(value))
@@ -752,15 +768,47 @@ function readOpenCodeCredential(env: NodeJS.ProcessEnv, readText: (path: string)
 }
 
 /** The CLI is xdg-flavoured on every platform, so the xdg data folder comes first. */
-function openCodeAuthText(env: NodeJS.ProcessEnv, readText: (path: string) => string | null): string | null {
+function openCodeDataDirs(env: NodeJS.ProcessEnv): string[] {
   const home = env.HOME || env.USERPROFILE || homedir();
-  const roots = [
+  return [
     env.XDG_DATA_HOME || join(home, ".local", "share"),
     process.platform === "darwin" ? join(home, "Library", "Application Support") : "",
     process.platform === "win32" ? env.LOCALAPPDATA || join(home, "AppData", "Local") : "",
-  ].filter(Boolean);
-  for (const root of roots) { const text = readText(join(root, "opencode", "auth.json")); if (text) return text; }
+  ].filter(Boolean).map((root) => join(root, "opencode"));
+}
+
+function openCodeAuthText(env: NodeJS.ProcessEnv, readText: (path: string) => string | null): string | null {
+  for (const dir of openCodeDataDirs(env)) { const text = readText(join(dir, "auth.json")); if (text) return text; }
   return null;
+}
+
+function openCodeStoreText(env: NodeJS.ProcessEnv, readStore?: (path: string) => string | null): string | null {
+  if (!readStore) return null;
+  for (const dir of openCodeDataDirs(env)) { const text = readStore(join(dir, "opencode.db")); if (text) return text; }
+  return null;
+}
+
+/** OpenCode v2's active logins, newest first per provider, as v1's auth.json shape. Read-only; null when the database
+ * or its credential table is missing, or it cannot be read. */
+export function readOpenCodeDatabase(path: string): string | null {
+  let db: DatabaseSync | undefined;
+  try {
+    const stat = statSync(path);
+    if (!stat.isFile()) return null;
+    db = new DatabaseSync(path, { readOnly: true, timeout: 1000 });
+    const rows = db.prepare("SELECT integration_id AS provider, value FROM credential WHERE active = 1 ORDER BY time_updated DESC").all() as Array<{ provider: unknown; value: unknown }>;
+    const stored: Record<string, unknown> = {};
+    for (const { provider, value } of rows) {
+      if (typeof provider !== "string" || typeof value !== "string" || provider in stored) continue;
+      const parsed = parseJson(value);
+      if (asRecord(parsed)) stored[provider] = parsed;
+    }
+    return Object.keys(stored).length ? JSON.stringify(stored) : null;
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* already closed */ }
+  }
 }
 function errorRow(account: PlanAccount, error: string): PlanProviderRow {
   return {
@@ -792,17 +840,43 @@ function okRow(account: PlanAccount, windows: PlanWindows): PlanProviderRow {
   };
 }
 
+const latestClaudeRenewals = new WeakMap<object, { since: number; pending: boolean }>();
+
 async function fetchProvider(account: PlanAccount, deps: PlanUsageDeps): Promise<PlanProviderRow | null> { // null: OpenCode, in every fleet, with no key of its own
   if (account.driver === "antigravity") return fetchAntigravity(account, deps);
+  const refresh = account.driver === "claude" ? deps.claudeRefresh : undefined;
+  const instance = refresh?.get(account.id);
+  const sameInstance = () => instance && refresh?.get(account.id) === instance;
   let credential: PlanCredential;
+  let renewal = instance ? latestClaudeRenewals.get(instance) : undefined;
   try {
     credential = await deps.credentials.read(account);
+    if (credential.expired && refresh) {
+      if (!instance?.readTerminalSignIn || !sameInstance()) return errorRow(account, "claude_access_expired");
+      const since = deps.now?.() ?? Date.now();
+      await instance.readTerminalSignIn().catch(() => undefined);
+      if (!sameInstance()) return errorRow(account, "claude_access_expired");
+      credential = await deps.credentials.read(account);
+      if (credential.expired || !sameInstance()) return errorRow(account, "claude_access_expired");
+      const latest = latestClaudeRenewals.get(instance);
+      if (credential.token && (latest === renewal || !latest || since > latest.since)) {
+        renewal = { since, pending: true };
+        latestClaudeRenewals.set(instance, renewal);
+      }
+    }
   } catch {
     return account.driver === "opencode" ? null : errorRow(account, signInAgain(account.driver));
   }
   if (credential.expired || !credential.token) return account.driver === "opencode" && !credential.expired ? null : errorRow(account, signInAgain(account.driver));
   try {
-    if (account.driver === "claude") return await fetchClaude(account, credential.token, deps);
+    if (account.driver === "claude") {
+      const row = await fetchClaude(account, credential.token, deps);
+      if (instance && renewal?.pending && sameInstance() && latestClaudeRenewals.get(instance) === renewal && (!row || row.ok)) {
+        renewal.pending = false;
+        if (row) await refresh?.renewed(account.id, renewal.since);
+      }
+      return row ?? errorRow(account, signInAgain("claude"));
+    }
     if (account.driver === "codex") return await fetchCodex(account, credential.token, credential.accountId, deps);
     return await fetchOpenCode(account, credential.token, deps);
   } catch {
@@ -862,13 +936,13 @@ function authRejected(status: number): boolean {
   return status === 401 || status === 403;
 }
 
-async function fetchClaude(account: PlanAccount, token: string, deps: PlanUsageDeps): Promise<PlanProviderRow> {
+async function fetchClaude(account: PlanAccount, token: string, deps: PlanUsageDeps): Promise<PlanProviderRow | null> {
   const result = await fetchJson(deps.fetch, CLAUDE_USAGE_URL, {
     Authorization: `Bearer ${token}`,
     Accept: "application/json",
     "anthropic-beta": "oauth-2025-04-20",
   }, deps.timeoutMs ?? PROVIDER_TIMEOUT_MS);
-  if (authRejected(result.status)) return errorRow(account, signInAgain("claude"));
+  if (authRejected(result.status)) return null;
   if (!result.ok || result.body === null || typeof result.body !== "object") return errorRow(account, failedRead("claude", result.status));
   return okRow(account, parseClaudeUsage(result.body));
 }

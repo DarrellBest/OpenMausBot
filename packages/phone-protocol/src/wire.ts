@@ -24,7 +24,7 @@ import type { ConnectorCardData } from "./connector-card.ts"; import type { McpC
 import type { SkillRequestCardData } from "./skill-request.ts"; import type { OutsideWriteCardField } from "./outside-write.ts";
 import type { QuestionRequestCardData } from "./ask-question.ts";
 import type { AutomationLine, RoutineRunCardData } from "./routine-run.ts";
-import type { WidgetPayload } from "./widget.ts";
+import type { WidgetPayload } from "./widget.ts"; import type { HomeWidget } from "./home-widget.ts";
 import type { AppFromRef, AppPayload, AppPointedRef } from "./app.ts";
 import type { GroupGoalRunCardData } from "./group-goal-run.ts"; import type { BurstCardData } from "./burst.ts"; import type { RuntimeEvent, SubagentRecord } from "./runtime-events.ts";
 import type { NotificationLogEntry } from "./notification.ts";
@@ -88,6 +88,8 @@ export type MausExpression = string;
  * never counts as busy. */
 export type BotActivity = "working" | "waiting-on-you" | "idle" | "no-signal" | "dead" | "parked.computer";
 
+export type TaskUsageBilling = "metered" | "subscription" | "local" | "mixed";
+
 /** What a task has spent, banked once per settled turn. */
 export interface TaskUsage {
   input: number;
@@ -96,6 +98,8 @@ export interface TaskUsage {
   cachedInput?: number;
   /** null until any turn reported a cost — most engines never do */
   costUsd: number | null;
+  /** how cost-bearing turns on this task were billed */
+  billing?: TaskUsageBilling;
   turns: number;
   /** the most recent settled turn on its own */
   lastTurn?: { input: number; output: number; cachedInput?: number; costUsd: number | null };
@@ -570,7 +574,7 @@ export interface WireMessage extends ServerTextLine, HelperIntroField, SetupCard
   /** On a conversational bot's user line: the picker label of the quick model its reply ran on. */
   quickModel?: string;
   /** On a "Sent to" hand-off row: the done_when the sender set, redacted, so the chip can show what counts as finished. */
-  doneWhen?: string; /** On a Check before done line that sent the answer back for fixing: that round, so a client can fold the answer it replaced. */ checkRound?: number;
+  doneWhen?: string; /** On a Check before done line that sent the answer back for fixing: that round, so a client can fold the answer it replaced. */ checkRound?: number; /** On its closing line, always (empty when nothing changed): what the fixes changed, shown folded under it. */ checkChanges?: string;
   /** Set on the user-role line another bot delivered into this bot's own
    * conversation (coordinate_bots, start_thread). `incident`: the line is a
    * Team incidents report about that bot's thread
@@ -808,7 +812,7 @@ export interface GroupTask extends TaskCreation {
   lastThreadOrderAt?: number;
   /** Whether the title is eligible for automatic updates. Absent on older threads. */
   titleMode?: WireTask["titleMode"];
-  titleFromFirstMessage?: true;
+  titleFromFirstMessage?: true; /** The member bot that opened this thread (manage_room new_thread), the only bot that may rename it; absent when the person opened it. */ openedByBotId?: string;
   /** Whether a turn is actively running in this thread. */
   working?: boolean;
   /** The member bot currently speaking or generating in this thread, if any. */
@@ -852,6 +856,8 @@ export interface WireGroup {
   cwd?: string;
   pinnedCwd?: string | null;
   pinnedMessageId?: string;
+  /** A team-wide group created without bots. Losing a room's last bot does not set this. */
+  peopleOnly?: true;
   /** sidebar section heading this room is filed under, plus optional default-group & cross-department markers. */
   section?: string; defaultKind?: DefaultGroupKind; crossDepartment?: boolean;
   /** New user-created rooms start with setup pending. */
@@ -950,6 +956,9 @@ export type ServerFrame =
   | { kind: "group.deleted"; groupId: string }
   | { kind: "routine"; routine: Routine }
   | { kind: "routine.deleted"; routineId: string }
+  /** A home-screen widget was pinned or re-pinned (whole widget), or unpinned. */
+  | { kind: "home-widget"; widget: HomeWidget }
+  | { kind: "home-widget.deleted"; id: string }
   | { kind: "routine.run"; run: RoutineRun }
   | { kind: "webhook"; webhook: WebhookTrigger }
   | { kind: "webhook.attempt"; attempt: WebhookAttempt }
@@ -979,6 +988,7 @@ export type ServerFrame =
   /** A job is waiting for the phone whose registry key this is; it polls now. */
   | { kind: "device.job"; phone: string; id: string }
   /** Who is here on a Team Cloud (shared/team-presence.ts). */
+  | { kind: "team.direct" }
   | PresenceFrame | /** A Team Board item was made, changed or removed (board.ts). */ BoardItemFrame
   /** The config status object spread flat into the frame. */
   | ({ kind: "config" } & Record<string, unknown>);
