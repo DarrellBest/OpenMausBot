@@ -1,3 +1,6 @@
+import { channelTaskDeletion } from "./channel-task-deletion.ts";
+import { speechCaller } from "./speech-caller.ts";
+import { sendRoomAudience, speechTarget, checkRoomSpeech } from "./room-speech.ts";
 import { z } from "zod";
 import { routeRunOwners, type Actor, type RouteRunOwners } from "../host/run-owner.ts";
 import type { ResolvedSender, RoomTaskCreateResponse, RoomTaskUpdateResponse, RoomUpdateResponse, WireGroup } from "../../shared/wire.ts";
@@ -50,13 +53,18 @@ import { conversationLanguage } from "../server-lines.ts";
 import { bulkDeleteThreadIds, outsideClosedScope, type BulkDeleteRefusal } from "./bulk-delete.ts";
 import { FORK_BUSY, FORK_NO_TEXT, parseForkRequest } from "./fork-request.ts";
 import { PASS, type RouteHandler } from "./table.ts";
+import type { MeetingLineHandlers } from "./room-meeting.ts";
+import { parseMeetingCutOff } from "../../shared/meeting-cut-off.ts";
 import { sawThread } from "../thread-presence.ts";
 import { readThreadNotifications, type NotificationListed } from "./notifications.ts";
 import { readDepartmentMeta, writeEveryoneRemoved } from "../section-context.ts";
 
 export type MessagePage = { messages: Array<Message | Record<string, unknown>>; hasMore?: boolean; activeLeafId: string | null };
 
-export interface ChannelRouteDeps {
+export interface ChannelRouteDeps extends MeetingLineHandlers {
+  pairedDesktop?: boolean;
+  admitSpeech?: import("./speech-approvals.ts").AdmitSpeech;
+  sessionLive?(sessionId: string): boolean;
   /** Whoever asked owns the run, where several people write. */
   runOwners?: RouteRunOwners;
   runActor?(auth: RequestAuth): Actor;
@@ -64,7 +72,6 @@ export interface ChannelRouteDeps {
     | "patchMessage" | "group" | "groupTaskByThread" | "bot" | "switchGroupTask" | "patchGroupTask" | "patchGroup" | "markGroupThreadUnread" | "messagesFor" | "groupTasks" | "deleteGroupTasks" | "deleteGroup"
     | "createGroupTask" | "forkGroupTask" | "appendMessage">;
   cfg: Pick<AppConfig, "budgets">;
-  /** What people's lines are called in this conversation (replies.ts PersonName). */
   userName(threadId: string): PersonName;
   /** The desktop app owns this server, so a loopback caller is its owner. */
   desktopManaged: boolean;
@@ -118,7 +125,7 @@ export interface ChannelRouteDeps {
     sendId: string | undefined,
     channelMode: "chat" | "goal",
     queueId: undefined,
-    options: { widgetBotId?: string; widgetPress?: Message["widgetPress"]; via?: "api"; sender?: ResolvedSender; trigger?: UsageTrigger; threadId?: string; mentions?: string[]; pointed?: RoomPick },
+    options: { widgetBotId?: string; widgetPress?: Message["widgetPress"]; via?: "api"; sender?: ResolvedSender; trigger?: UsageTrigger; threadId?: string; mentions?: string[]; pointed?: RoomPick; meetingId?: string },
   ): Message;
   applyRoomHoldsFromMessage(groupId: string, text: string, mentions?: readonly string[]): void;
   /** A person's chat line in a thread whose board item waits on a person: the line addressed to the bot that asked, and
@@ -127,7 +134,6 @@ export interface ChannelRouteDeps {
   /** What a resent line may have been saved as by `boardReply`. */
   boardAddressed?(groupId: string, threadId: string, text: string): string | null;
   cancelGroupTurnOperations(groupId: string, threadId: string): void;
-  /** Whether this bot's live turn in the thread is a job another bot handed it. */
   speakerOnHandedWork(threadId: string, botId: string): boolean;
   drainQueuedChannelSends(threadId?: string): ChannelQueueDrainResult | undefined;
   clearTurnDigestState(threadId: string): void;
@@ -154,27 +160,7 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
   } = deps; const owners = routeRunOwners(deps.runOwners, deps.runActor);
   const DESKTOP_MANAGED = deps.desktopManaged;
   const roomStops = new StopReceipts<StopAnswer>();
-  const deleteRefusal = (auth: RequestAuth, groupId: string, threadId: string): { status: 403 | 404 | 409; error: string } | null => {
-    if (phoneSecretSubmissions.hasThread(threadId)) {
-      return { status: 409, error: "this task is securely saving a credential — try again when it finishes" };
-    }
-    if (groupThreadIsWorking(groupId, threadId)) return { status: 409, error: "this task is running — stop it first" };
-    if (!store.groupTaskByThread(groupId, threadId)) return { status: 404, error: "no such channel task" };
-    const notYours = cloudThreadRefusal(auth, threadId);
-    return notYours ? { status: 403, error: notYours } : null;
-  };
-  const deleteGroupTasks = (groupId: string, threadIds: string[]) => {
-    const stagedSkillCleanups = new Map(threadIds.map((threadId) => [threadId, stagedSkillCleanupsForThread(threadId)]));
-    const result = store.deleteGroupTasks(groupId, threadIds);
-    for (const threadId of result?.deleted ?? []) {
-      lastReply.delete(threadId);
-      clearTurnDigestState(threadId);
-      skillReview.dropThread(threadId);
-      revokeInternalCapabilitiesForThread(threadId);
-      rejectDeletedThreadSkillStages(stagedSkillCleanups.get(threadId) ?? []);
-    }
-    return result;
-  };
+  const { deleteRefusal, deleteGroupTasks } = channelTaskDeletion(deps);
   const personCloser = (auth: RequestAuth, threadId: string): RoomThreadCloser => {
     const sender = messageSender(auth);
     return { kind: "person", id: sender?.id ?? "owner", name: sender?.name ?? personOf(deps.userName(threadId), {}) };
@@ -486,7 +472,12 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
       if (markedRemoved) broadcast({ kind: "departmentMeta", departmentMeta: readDepartmentMeta() });
       return json(res, 200, { ok: true });
     }
-    m = path.match(/^\/api\/groups\/([\w-]+)\/messages$/);
+    m = path.match(/^\/api\/groups\/([\w-]+)\/(messages|speech)$/);
+    const speech = m?.[2] === "speech";
+    if (m && speech && (method === "GET" || method === "POST")) {
+      if (!speechCaller(auth)) return json(res, 403, { error: "paired device or session required" });
+      if (method === "GET") return json(res, 400, { error: "meeting required" });
+    }
     if (m && method === "POST") {
       const body = await readBody(req);
       if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -499,6 +490,9 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
       if (answering && auth.kind === "loopback" && !auth.desktopViewer && !auth.companionDevice) {
         return json(res, 403, { error: "answer this card from the app" });
       }
+      const target = speech ? speechTarget(body) : null;
+      if (speech && !target) return json(res, 400, { error: "invalid meeting speech" });
+      if (target?.lookup) return sendRoomAudience(deps, m[1], { auth, res, json }, target);
       const group = store.group(m[1]);
       if (!group) return json(res, 404, { error: "no such group" });
       if (body.mode !== undefined && body.mode !== "chat" && body.mode !== "goal") {
@@ -513,6 +507,10 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
       }
       const mentions = parseMentionPicks(body.mentions);
       if (mentions === null) return json(res, 400, { error: "mentions must be a list of up to 20 bot ids" });
+      if (body.meetingId !== undefined && (typeof body.meetingId !== "string" || !/^meeting-[\w-]{1,80}$/.test(body.meetingId) || channelMode !== "chat")) {
+        return json(res, 400, { error: "meetingId must be a meeting's id, on a chat line" });
+      }
+      const meetingId: string | undefined = body.meetingId;
       const threadId = body.threadId ?? group.threadId;
       const trigger = usageTriggerFor(auth);
       try {
@@ -541,13 +539,17 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
       if (textRefused) return json(res, 400, { error: textRefused });
       const text = String(line ?? "").trim();
       if (!text) return json(res, 400, { error: "text required" });
+      const meetingRefused = !meetingId || speech ? null : deps.meetingLine ? deps.meetingLine(auth, group.id, threadId, meetingId) : { status: 409, code: "meeting_over", error: "Meetings are not held here." };
+      // A line the meeting took before it ended still gets its receipt when its first answer was lost.
+      const taken = meetingRefused?.code === "meeting_over" && sendId !== undefined
+        && acceptedSendMatch(store.messagesFor(threadId), sendId, text, replyTo?.id, channelMode).kind === "match";
+      if (meetingRefused && !taken) return json(res, meetingRefused.status, { error: meetingRefused.error, code: meetingRefused.code });
       // What the person pointed at in a member's page: only a typed chat line carries it, and it goes to the page's bot.
       const pointing = body.pointed !== undefined && body.pointed !== null;
       if (pointing && channelMode === "goal") return json(res, 400, { error: "a goal is a plain typed message" });
       const pointed = pointing ? prepareRoomPointed(store, threadId, body.pointed) : null;
       if (pointed && !pointed.ok) return json(res, pointed.status, refusalBody(pointed));
       const pick = pointed?.pick;
-
       // A bot's shell is a loopback caller too: with no paired session and no browser origin the message
       // is stamped, not trusted as typed (readers, posting budget and transcript see the stamp), and logged.
       const browserOrigin = typeof req.headers.origin === "string" && req.headers.origin.trim() !== "";
@@ -592,6 +594,8 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
           }
           const current = store.group(group.id);
           if (!current) throw Object.assign(new Error("no such group"), { status: 404 });
+          const refusal = target && checkRoomSpeech(deps, auth, current, target, body, req.aborted || res.destroyed);
+          if (refusal) return refusal;
           const ownsTarget = current.threadId === threadId || store.groupTasks(current.id).some((task) => task.threadId === threadId);
           if (!ownsTarget) {
             throw Object.assign(new Error("no such thread in channel"), {
@@ -608,15 +612,25 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
             throw Object.assign(new Error("the bot that made this page is on hold in this room; let it answer again first"), { status: 409 });
           }
           // A program on this machine (a bot's shell, a script) reads the ids it can send again with; a person never sees them.
-          const sameName = press ? null : auth.kind === "loopback" && !browserOrigin
+          // A spoken line is never sent back: the meeting says the shared name out loud instead.
+          const sameName = meetingId || press ? null : auth.kind === "loopback" && !browserOrigin
             ? sameNameRefusalForBots(text, members, mentions, current.name, "sent")
             : sameNameRefusal(text, members, mentions, conversationLanguage(threadId));
           if (sameName) throw Object.assign(new Error(sameName), { status: 409 });
-          if (!press && channelMode === "chat" && !owners.stopRefusal(auth, threadId)) applyRoomHoldsFromMessage(current.id, text, mentions);
-          const board = !press && channelMode === "chat" && !via && (trigger.kind === "user" || trigger.kind === "owner") ? deps.boardReply?.(current.id, threadId, text) ?? null : null;
+          const admission = () => {
+            const threadWorking = groupThreadIsWorking(current.id, threadId) || channelQueueHeld(current.id, threadId);
+            return admit("room", {}, { roomWorking: threadWorking, threadWorking });
+          };
+          const immediate = speech ? admission() : undefined;
+          if (immediate && immediate.action !== "start") {
+            return { code: "speech_busy", error: "room busy" };
+          }
+          // A spoken line never holds or releases anyone: "Maya, stop" in a meeting is talk, not a command for every thread.
+          if (!press && channelMode === "chat" && !meetingId && !owners.stopRefusal(auth, threadId)) applyRoomHoldsFromMessage(current.id, text, mentions);
+          if (meetingId) deps.meetingHearing?.(meetingId, parseMeetingCutOff(body.cutOff));
+          const board = !press && channelMode === "chat" && !via && !meetingId && (trigger.kind === "user" || trigger.kind === "owner") ? deps.boardReply?.(current.id, threadId, text) ?? null : null;
           const lineText = board?.text ?? text, lineMentions = board ? [...new Set([...(mentions ?? []), board.botId])] : mentions;
-          const threadWorking = groupThreadIsWorking(current.id, threadId) || channelQueueHeld(current.id, threadId);
-          const decision = admit("room", {}, { roomWorking: threadWorking, threadWorking });
+          const decision = immediate ?? admission();
           if (decision.action === "queue") {
             const queued = queueChannelMessage(current.id, threadId, lineText, {
               replyToId: replyTo?.id,
@@ -627,17 +641,21 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
               trigger,
               widgetBotId, widgetPress, mentions: lineMentions,
               ...(pick ? { pointed: pick } : {}),
+              ...(meetingId ? { meetingId } : {}),
             });
             press?.settle(queued.id);
+            if (meetingId) deps.meetingLineTaken?.(meetingId);
             board?.resume();
             return { ok: true as const, queued: true as const, queueId: queued.id, threadId, at: queued.queuedAt };
           }
-          const message = startGroupTurn(current.id, lineText, replyTo, sendId, channelMode, undefined, { via, sender: messageSender(auth), trigger, threadId, widgetBotId, widgetPress, mentions: lineMentions, ...(pick ? { pointed: pick } : {}) });
+          const message = startGroupTurn(current.id, lineText, replyTo, sendId, channelMode, undefined, { via, sender: messageSender(auth), trigger, threadId, widgetBotId, widgetPress, mentions: lineMentions, ...(meetingId ? { meetingId } : {}), ...(pick ? { pointed: pick } : {}) });
+          if (meetingId) deps.meetingLineTaken?.(meetingId);
           press?.settle();
           board?.resume();
           return { ok: true as const, threadId, message };
         },
       );
+      if ("error" in receipt) return json(res, receipt.code === "speech_approval_required" ? 403 : 409, receipt);
       return json(res, 202, receipt);
     }
     m = path.match(/^\/api\/groups\/([\w-]+)\/queue\/([\w-]+)$/);
@@ -686,6 +704,7 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
       }
       const current = store.group(group.id);
       if (!current) return json(res, 404, { error: "no such room" });
+      if (deps.meetingOpen?.(targetThreadId)) return json(res, 409, { error: "a meeting is going on in this thread, so each line waits its turn", code: "meeting_open" });
       const speakerBotId =
         groupSpeakers.get(targetThreadId)?.botId ??
         (targetThreadId === current.threadId ? current.busyBotId : undefined);
@@ -899,6 +918,7 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
           if (drained === "started") return json(res, 200, { ok: true, started: true, threadId: targetThreadId });
           if (drained === "failed") return json(res, 200, { ok: true, queued: true, threadId: targetThreadId, blockedBy: "interrupted" });
           if (drained === "missing") return json(res, 409, { error: "the channel switched tasks before it could receive the message" });
+          if (drained === "ended") return json(res, 409, { error: "This meeting has ended.", code: "meeting_over" });
         }
         const turnMoved = steered === "refused" && !(after && afterSpeakerBotId === speakerBotId && groupThreadIsWorking(after.id, targetThreadId));
         return json(res, 200, { ok: true, queued: true, threadId: targetThreadId, ...(turnMoved ? { blockedBy: "turn" } : {}) });
