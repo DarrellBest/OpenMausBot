@@ -42,7 +42,7 @@ import { homedir } from "node:os";
 import { createCloudSend } from "./cloud-send.mjs";
 import { codeLine, createCodeCarrier, stuckCode } from "./move-code.mjs";
 import { folderName, shownFolder } from "./move-lending.mjs";
-import { createTeamMove, ownHold, parseTeamMoves } from "./team-move.mjs";
+import { createTeamMove, NOTHING_TO_MOVE, ownHold, parseTeamMoves } from "./team-move.mjs";
 import nativeText from "./native-text.cjs";
 
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -340,7 +340,7 @@ export function createPlaceMove({ from, to, forgotten = () => false, journal, se
     };
     const code = typeof move.project?.id === "string" ? createCodeCarrier({ botId, id: move.project.id, source: here.get, target: there.get, sleep: gate.sleep, log, t, called: (folder) => (fromKey === COMPUTER ? shownFolder(folder, homedir()) : folderName(folder)),
       kept: { read: () => moveOf(botId)?.project, write: (change) => { note(botId, (now) => ({ ...now, project: { ...now.project, ...change } })); } },
-      refuse: (look) => (look.now ? refuse("codeChanged", { bot: move.bot.name, reason: look.now.join(" ") }) : refuse("code", { bot: move.bot.name, reason: codeLine({ goes: false, ...look }, { folder: move.project.folder, from: fromKey === COMPUTER ? null : origin.name, place: arrivesHere ? null : move.team.name }, t) })) }) : null;
+      refuse: (look) => (look.now ? refuse("codeChanged", { bot: move.bot.name, reason: look.now.join(" ") }) : refuse("code", { bot: move.bot.name, reason: codeLine({ goes: false, ...look }, { folder: look.folder ?? move.project.folder, from: fromKey === COMPUTER ? null : origin.name, place: arrivesHere ? null : move.team.name }, t) })) }) : null;
     const pairStore = () => sendState(pairFile(carried ? origin.environmentId : mine().environmentId, move.to.environmentId));
     const send = lazy(() => createSend({
       local: botOnlyRead(source),
@@ -432,6 +432,13 @@ export function createPlaceMove({ from, to, forgotten = () => false, journal, se
       const away = far && fromKey !== "cloud" ? sentence((await call(here, "GET", route)).body?.leaving) : null;
       if (away) throw refuse("elsewhere", { ...names, other: away });
       return bot;
+    }
+
+    /** Refused before anything is held or copied: a bot the list of what goes along leaves out would never be made there. */
+    async function goesAlong() {
+      const listed = await source.read(`/api/cloud-send?move=1&scope=${await scope()}`).then(answer);
+      if (!listed.ok) throw noAnswer(fromKey, listed.status);
+      if (!list(listed.body?.items).some((item) => item?.kind === "bot" && item.id === botId)) throw coded("nothing", NOTHING_TO_MOVE, { final: true, refusal: { code: "nothing", params: {} } });
     }
 
     /** Refused before anything is copied: a bot too big to carry, or one the destination has no room for. */
@@ -690,6 +697,7 @@ export function createPlaceMove({ from, to, forgotten = () => false, journal, se
       prepare: () => step(async () => {
         await movable();
         await bothMoveBots();
+        await goesAlong();
         const sized = moveOf(botId)?.sized ? {} : { sized: await fits() };
         await code?.prepare();
         return sized;

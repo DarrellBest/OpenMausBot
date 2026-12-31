@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { codeLine, createCodeCarrier, stuckCode } from "./move-code.mjs";
 import { shownFolder } from "./move-lending.mjs";
 import nativeText from "./native-text.cjs";
-import { createTeamMove, ownHold, parseTeamMoves, RETRY_MS } from "./team-move.mjs";
+import { createTeamMove, NOTHING_TO_MOVE, ownHold, parseTeamMoves, RETRY_MS } from "./team-move.mjs";
 import { QUEUE_POLL_MS, switchOn } from "./one-home.mjs";
 
 export const MY_CLOUD = Object.freeze({ id: "my-cloud", name: "My Cloud" });
@@ -193,7 +193,7 @@ export function createBotMove({ journal, local, send, session, lease = null, rea
         kept: { read: () => current().projects?.[botId], write: (change) => { const { projects } = current(); note(move.bot.id, { projects: { ...projects, [botId]: { ...projects[botId], ...change } } }); } },
         refuse: (look) => {
           const bot = list(current().bots).find((entry) => entry.id === botId)?.name ?? move.bot.name;
-          const said = look.now ? t("native.moveCode.changed", { bot, reason: look.now.join(" ") }) : t("native.moveCode.refused", { bot, reason: codeLine({ goes: false, ...look }, { folder: agreed.folder, from: null, place: MY_CLOUD.name }, t) });
+          const said = look.now ? t("native.moveCode.changed", { bot, reason: look.now.join(" ") }) : t("native.moveCode.refused", { bot, reason: codeLine({ goes: false, ...look }, { folder: look.folder ?? agreed.folder, from: null, place: MY_CLOUD.name }, t) });
           const { projects } = current();
           note(move.bot.id, { codeError: said, projects: { ...projects, [botId]: { ...projects?.[botId], said } } });
           return Object.assign(new Error(said), { final: true });
@@ -274,7 +274,7 @@ export function createBotMove({ journal, local, send, session, lease = null, rea
         const away = await gone(ids());
         if (away.length) leaveOut(away, move.bot.id);
         const bots = list(current().bots).filter((bot) => carried.has(bot.id) && !away.includes(bot.id));
-        if (!bots.length) throw Object.assign(new Error("These bots have nothing to move yet."), { final: true });
+        if (!bots.length) throw Object.assign(new Error(NOTHING_TO_MOVE), { final: true });
         // Each is looked at before the choice stops for one: the next step then knows of all that can't go.
         let stays = null;
         for (const project of code(bots.map((bot) => bot.id))) await project.prepare().catch((error) => { if (!error?.refused) throw error; stays ??= error; });

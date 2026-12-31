@@ -92,6 +92,10 @@ export function oneHomeCloud(state) {
   };
 }
 
+/** Whether nobody can say yet what this sign-in has: while the app reads it at its start, signs in, or can't have it checked
+ * now. Never for a person who is signed out or has to sign in again. */
+export const accountUnknown = (state) => !state || ["connecting", "unavailable"].includes(state.status) || (state.status === "signed-out" && state.message === "restoring");
+
 /** Whether a person with this sign-in has no My Cloud yet and may get one: signed out, signed in with no plan (also while
  * they pay for one), or one they bought that is still being set up. False for everyone it would be wrong to offer one: in
  * a team or invited to one, a Cloud or plan of their own in any other state, and a sign-in that can't be checked now. */
@@ -313,7 +317,7 @@ export function installOneHome({ localRequest: anyServer, clean = null, account,
     const client = account(), mine = oneHomeCloud(client?.state());
     return client && mine?.verified && mine.ready && !mine.ended && mine.origin ? { origin: mine.origin, open: () => backSession.open({ origin: mine.origin, grant: () => client.pairHome() }), done: () => { void backSession.end(); } } : null;
   };
-  const placeMove = installPlaceMove({ ipcMain: sendDeps.ipcMain, cloudPage: sendDeps.cloudPage, localRequest, fetch: sendDeps.cookieFetch ?? fetchImpl, ownPlaces, cloud: myCloud, installation, openPlace, log, t,
+  const placeMove = installPlaceMove({ ipcMain: sendDeps.ipcMain, cloudPage: sendDeps.cloudPage, localRequest, fetch: sendDeps.cookieFetch ?? fetchImpl, ownPlaces, cloud: myCloud, cloudTakes: cloudTakesBots, installation, openPlace, log, t,
     left: (botId, from) => { if (from === "cloud") botMove.forget(botId); },
     toCloud: { has: (botId) => botMove.moving().includes(botId), leave: (botId) => botMove.letGo(botId),
       // What a stopped move left there of the bot, once it was seen to: "silent", My Cloud didn't say that it is this
@@ -343,16 +347,21 @@ export function installOneHome({ localRequest: anyServer, clean = null, account,
         ...(more?.cloud && (more.cloud !== "setup" || await sendDeps.sellsCloud?.() !== false) ? [{ key: "cloud", kind: "my-cloud", name: t("cloudSetup.myCloud"), state: more.cloud }] : []), ...places];
     },
     begin: async (botId, key, code) => (await fromHere(botId, key) ? moveBots([botId], code ? { folder: false, code: true } : undefined, code ? { [botId]: code } : {}) : placeMove.begin(botId, key, code)),
-    async code(botId, key, words) {
-      if (!await fromHere(botId, key)) return placeMove.code(botId, key, words);
-      const { goes, lines, said } = await codeOf([botId], words);
+    async code(botId, key, words, moving) {
+      if (!await fromHere(botId, key)) return placeMove.code(botId, key, words, moving);
+      const { goes, lines, said } = await codeOf([botId], words, moving);
       return goes[botId] || lines.length ? { goes: Boolean(goes[botId]), lines, said, ...(goes[botId] ? { folder: goes[botId].folder } : {}) } : null;
     },
     moving(botId) {
       const view = cardMove(botId);
       return view ? { key: view.to.key, name: view.to.name, ...(view.state === "refused" ? { refused: view.error ?? t("native.placeMove.failed", { bot: view.bot.name, place: view.to.name }) } : {}) } : null;
     },
+    // A sign-in that can't be checked now says nothing; only one that was read does.
+    sold: () => { const state = account()?.state(); return state?.status === "connected" && !noCloudYet(state); },
+    copies: () => !cloudTakesBots() && copy.state().available,
     letGo: (botId) => { botMove.letGo(botId); placeMove.cancel(botId); },
+    refuses: (from, key) => (from === "computer" ? null : placeMove.shut(key)),
+    unknown: (from, key) => [from, key].includes("cloud") && accountUnknown(account()?.state()),
   });
   // The MausBot MCP link follows this computer's bots to My Cloud and back (mcp-link-handover.mjs).
   const link = createLinkHandover({
@@ -443,7 +452,8 @@ export function installOneHome({ localRequest: anyServer, clean = null, account,
       return !(chooses && choice.read()?.answered !== true && (await botsHere()).length > 1);
     },
     frozen: async () => (await local.json("/api/move/freeze"))?.frozen === true,
-    bots: async () => (await botsHere()).length,
+    // What a copy would carry: MausBot too, once the person wrote to it.
+    bots: async () => (await local.json("/api/cloud-send?move=1"))?.items?.filter((item) => item?.kind === "bot" && !item.unspoken).length ?? 0,
     counts: async () => {
       const [items, chats] = await Promise.all([local.json("/api/cloud-send?move=1"), local.json("/api/cloud-send/chats")]);
       return countCopy(items?.items, chats?.conversations, send.forCopy());
@@ -506,13 +516,13 @@ export function installOneHome({ localRequest: anyServer, clean = null, account,
   /** The folder, as the step named it, of each bot whose code the step last said goes along, and the lines that said so, by
    * the bot's id. */
   const agreedCode = new Map();
-  async function codeOf(ids, words = t) {
+  async function codeOf(ids, words = t, moving = false) {
     const all = (await local.json("/api/bots?messages=0"))?.bots ?? [];
-    const bots = ids.flatMap((id) => { const bot = all.find((entry) => entry?.id === id); return bot ? [{ id, folder: shownFolder(bot.cwd ?? null, homedir()) }] : []; });
+    const bots = ids.flatMap((id) => { const bot = all.find((entry) => entry?.id === id); return bot ? [{ id, folder: shownFolder(bot.cwd ?? null, homedir()), cwd: bot.cwd ?? null }] : []; });
     const mine = oneHomeCloud(account()?.state());
     const described = mine?.origin && bots.some((bot) => bot.folder) ? await fetchImpl(`${mine.origin}/.well-known/openmausbot/environment`, { cache: "no-store", redirect: "error", credentials: "omit",
       signal: AbortSignal.timeout(10_000), headers: { accept: "application/json" } }).then((said) => (said.ok && !asleepAnswer(said) ? said.json() : null)).catch(() => null) : null;
-    return codeForCloud({ bots, source: { call: (method, route, body) => local.call(method, route, body) }, described, name: t("cloudSetup.myCloud"), stuck: (id) => botMove.codeStuck(id), there: (id) => botMove.codeThere(id), t: words });
+    return codeForCloud({ bots, source: { call: (method, route, body) => local.call(method, route, body) }, described, name: t("cloudSetup.myCloud"), stuck: (id) => botMove.codeStuck(id), there: (id) => botMove.codeThere(id), moving, t: words });
   }
   const askedBots = (ids) => (Array.isArray(ids) ? ids.map(String) : []).filter((id) => /^[\w-]{1,128}$/u.test(id)).slice(0, 500);
   sendDeps.ipcMain.handle("cloud-send:move-changes", localPage("cloud-send:move-changes", async (ids) => {
